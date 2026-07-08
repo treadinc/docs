@@ -1,0 +1,153 @@
+---
+title: Geofence-driven load progressions
+sidebarTitle: Geofence load progressions
+description: How trucks entering and exiting geofences move loads through pickup, dropoff, and completion—and the edge cases that can end a load early.
+---
+
+Tread can advance a load automatically as a truck drives its route. When the truck crosses a site's geofence, the platform reads that crossing as progress and moves the job's state forward—no manual taps required. This page explains how that automation works, how it differs across order types, and the site configurations that produce surprising results.
+
+## The pipeline at a glance
+
+A geofence progression flows through four stages:
+
+<Steps>
+  <Step title="A truck crosses a geofence">
+    The driver app streams GPS pings. When consecutive pings show the truck moving across a monitored site's boundary, the platform records a boundary crossing—an **enter** or an **exit**.
+  </Step>
+  <Step title="A geofence trigger is created">
+    Each crossing becomes a `GeofenceTrigger`. At creation, the trigger is matched to a **waypoint** so the platform knows *what* the site represents for this truck—a pickup or a dropoff.
+  </Step>
+  <Step title="The trigger is processed">
+    Creating a trigger enqueues background processing. The processor decides whether the crossing should advance the job and, if so, walks the job's state machine forward.
+  </Step>
+  <Step title="The load state advances">
+    State changes are written as job events. Exiting a dropoff site is the crossing that **completes a load**—and, depending on the order, either starts the next load or sends the job to review.
+  </Step>
+</Steps>
+
+## Matching a crossing to a waypoint
+
+A geofence is attached to a **site**. To turn a crossing into progress, the platform must decide which waypoint on the job that site corresponds to. It resolves the waypoint from the most specific place first:
+
+1. The **current active load's** waypoints, matched by site.
+2. The **job's** waypoints, matched by site.
+
+If neither has a waypoint at that site, the trigger has **no waypoint** and is skipped—it cannot advance anything. This is why a site that isn't on the load or the job produces no progression even though the truck clearly drove through it.
+
+<Info>
+  Load-level waypoints override job-level waypoints. A load can carry its own pickup or dropoff site that differs from the job's, and the crossing resolves against the load first.
+</Info>
+
+Once a waypoint is matched, the platform derives the **location type** that drives progression:
+
+| Geofence tag | Location type used |
+| --- | --- |
+| **Site** (or untagged) | The matched waypoint's type—**pickup** or **dropoff** |
+| **Loading** | Loading (a timeline marker, see below) |
+| **Unloading** | Unloading (a timeline marker, see below) |
+
+## How crossings advance a load
+
+Each combination of crossing (enter or exit) and location type maps to a fixed progression. The processor walks the job from its current state up to the target for that crossing, applying every intermediate step it hasn't reached yet.
+
+The underlying load lifecycle is:
+
+```
+sent → accepted → to pickup → arrived pickup → loaded
+      → to dropoff → arrived dropoff → unloaded
+```
+
+<Tabs>
+  <Tab title="Enter">
+    | Site type | Advances the job to |
+    | --- | --- |
+    | **Pickup** | Arrived pickup |
+    | **Dropoff** | Arrived dropoff |
+
+    Entering a pickup site catches the job up to **arrived pickup** (accepting the job and marking it en route along the way if needed). Entering a dropoff site catches it up to **arrived dropoff**.
+
+    The first geofence entry on a job is timestamped, and site resource-usage logging is triggered for the active load.
+  </Tab>
+  <Tab title="Exit">
+    | Site type | Advances the job to |
+    | --- | --- |
+    | **Pickup** | To dropoff (arrives, loads, then heads out) |
+    | **Dropoff** | Unloaded, then the load is completed |
+
+    Exiting a pickup site means the truck has loaded and is leaving—the job advances through **arrived pickup → loaded → to dropoff**. Exiting a dropoff site means the delivery is done—the job advances through **arrived dropoff → unloaded** and then the load is completed.
+  </Tab>
+</Tabs>
+
+<Note>
+  Progression only moves **forward**. If a crossing targets a state the job has already passed, nothing happens. Entering a dropoff on a job that is already at `arrived_dropoff`, for example, is a no-op.
+</Note>
+
+### Loading and unloading markers
+
+When a geofence is tagged **loading** or **unloading** (rather than a plain site), entering it does not change the load's state. Instead it drops a **`JobLoading`** or **`JobUnloading`** marker on the timeline for context. Exiting a loading or unloading geofence *does* advance state, the same way a pickup or dropoff site exit does.
+
+## Completing a load and what happens next
+
+Completion is the important part—and the source of most surprises. **A load is completed when the truck exits its dropoff site.** At that moment the platform completes the current active load and then decides what comes next:
+
+- **If more loads remain**, the job goes back **en route** and the next load begins its own pickup → dropoff cycle.
+- **If every load on the job is finished** and it is a material-delivery job, the job moves to **review** (`in_review`) instead of starting a new load.
+
+This fork—start the next load versus send the whole job to review—is what distinguishes running loads from tonnage loads.
+
+## Running loads vs. tonnage loads
+
+<Tabs>
+  <Tab title="Running loads">
+    A **running** order is open-ended. The load count (for example, `Running (3+)`) is a target, not a hard stop: each time a load completes, the next load is created and the cycle repeats. Because there is always another load to run, exiting a dropoff site sends the job **back to pickup for the next load** rather than to review. A running job keeps cycling until dispatch ends it.
+
+    Practically: the driver hauls load after load, and each dropoff exit rolls straight into the next load.
+  </Tab>
+  <Tab title="Tonnage loads">
+    A **tonnage** order (unit of measure in tonnes or tons rather than a load count) has a finite target. Loads are generated to cover the ordered quantity. As each dropoff exit completes a load, the platform checks whether the ordered amount has been fulfilled. When the **last** load's dropoff exit finishes the job, the job moves to **review** so the delivered quantity can be reconciled against tickets before the order closes.
+
+    Practically: the final dropoff exit doesn't start a new load—it ends the run and hands the job to review.
+  </Tab>
+</Tabs>
+
+## Explicit sites vs. default sites
+
+A load's pickup and dropoff can be set two ways, and this affects which geofences can drive it:
+
+- **Explicit pickup and dropoff sites** — the load (or job) carries a pickup waypoint and a dropoff waypoint, each tied to a specific site. Crossings at those sites resolve cleanly to pickup and dropoff, and progression works as described above.
+- **Default sites** — when a load doesn't set its own pickup or dropoff, it falls back to the order's default sites. Only sites that are on the order (or in the default site list) are added to geofence monitoring, so a truck is only progressed by geofences the order actually knows about. If a load has no waypoint for a site the truck drives through, that crossing is skipped.
+
+<Warning>
+  If a load has no dropoff waypoint at all—neither its own nor a default—there is no dropoff exit to complete it, so geofence automation alone will never finish that load. It has to be advanced manually.
+</Warning>
+
+## Edge cases to watch for
+
+### Same pickup and dropoff site
+
+This is the configuration behind the `ORD-992044` report, where drivers were unexpectedly moved into review.
+
+When a load's pickup site and dropoff site are set to the **same** site, that site's geofence matches both a pickup waypoint and a dropoff waypoint. The crossing resolves to a single waypoint, and if it resolves as the **dropoff**, then the truck **exiting that shared site is read as a dropoff exit**. A dropoff exit completes the load—so the load is considered done the moment the truck leaves the pickup, before any real delivery has happened.
+
+For a single-load or otherwise finished material-delivery job, that early completion is also the *last* completion, so the job jumps straight to **review**. To the dispatcher it looks like the driver was moved into review for no reason.
+
+<Warning>
+  Avoid setting the same site as both pickup and dropoff on a load unless you intend the load to complete as soon as the truck leaves that site. If pickup and dropoff genuinely are the same yard, expect the load to close on exit and plan progression manually.
+</Warning>
+
+### Consecutive loads that share a site
+
+When one load's dropoff and the next load's pickup are the **same** site (common in loop hauls and yard-to-yard work), the truck may enter, have the load transition happen while parked, and then exit. The state machine still lands in the right place, but the new load's pickup timestamps can be anchored to the exit time rather than the moment the load actually transitioned. The end state is correct; the intermediate times can read as compressed in analytics.
+
+### When geofence processing is skipped
+
+A crossing is ignored—no progression, logged for audit—when any of these are true:
+
+- The crossing **matched no waypoint** on the active load or the job.
+- The job is **paused**.
+- The job is in a state that can't be progressed (it must be sent, accepted, or in an active pickup/dropoff state).
+- Legacy webhook-based geofence processing is enabled for the account (the in-house pipeline stands down so the two don't both act).
+
+## Related concepts
+
+- [Key concepts](/platform/key-concepts) — workspaces, projects, and roles.
